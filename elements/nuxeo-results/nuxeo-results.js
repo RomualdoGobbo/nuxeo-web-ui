@@ -209,7 +209,7 @@ Polymer({
           <template is="dom-if" if="[[_displayQuickFilters(displayQuickFilters, view)]]">
             <nuxeo-quick-filters
               quick-filters="{{quickFilters}}"
-              on-quick-filters-changed="fetch"
+              on-quick-filters-changed="_handleUserQuickFilterToggle"
             ></nuxeo-quick-filters>
           </template>
 
@@ -469,6 +469,7 @@ Polymer({
 
     // Update localStorage key when name changes (different documents have different names)
     '_updateStorage(name, _connectedUserId)',
+    '_enforcePendingQuickFilters(quickFilters.*)',
   ],
 
   listeners: {
@@ -482,12 +483,57 @@ Polymer({
     });
   },
 
+  /**
+   * Documents currently rendered in the active results view (used for selection and actions).
+   *
+   * Resolution order:
+   * 1. `view.items` when the view already exposes a plain array (e.g. data table, grid).
+   * 2. Otherwise `view.$.list.items` when the view delegates to an internal `iron-list`.
+   *
+   * Right after navigation or refresh, `view` may exist while `$` / `$.list` are not ready yet, or
+   * reading `items` can throw inside iron-list. Those cases return `[]` so observers and toolbars
+   * do not break.
+   */
   get items() {
-    if (this.view && this.view.items) {
-      return this.view.items;
+    if (!this.view) {
+      return [];
     }
-    // XXX: this.view.items is not working
-    return this.view && this.view.$.list ? this.view.$.list.items : [];
+    try {
+      if (Array.isArray(this.view.items)) {
+        return this.view.items;
+      }
+      if (this.view.$ && this.view.$.list) {
+        const listItems = this.view.$.list.items;
+        return Array.isArray(listItems) ? listItems : [];
+      }
+    } catch (e) {
+      /* Unsafe read during attach/refresh; treat as no rows yet */
+      return [];
+    }
+    return [];
+  },
+
+  _handleUserQuickFilterToggle(e) {
+    let eventFilters = this.quickFilters;
+    if (Array.isArray(e?.detail?.value)) {
+      eventFilters = e.detail.value;
+    } else if (Array.isArray(e?.target?.quickFilters)) {
+      eventFilters = e.target.quickFilters;
+    }
+    const filters = this._cloneQuickFilters(eventFilters);
+    // Single clone suffices — assign shared reference where independent copies are not needed
+    const requestId = this._nextQuickFiltersRequestId();
+    this._setPendingQuickFilters(filters);
+
+    // Keep provider/view in sync before fetching to avoid stale quick-filter state after navigation.
+    if (this.nxProvider) {
+      this.set('nxProvider.quickFilters', filters.slice());
+    }
+    if (this.view?.quickFilters !== undefined) {
+      this.view.quickFilters = filters.slice();
+    }
+
+    this._scheduleQuickFilterFetch(requestId);
   },
 
   detached() {
@@ -509,6 +555,8 @@ Polymer({
     if (this._applyDocPrefsDebouncer && this._applyDocPrefsDebouncer.flush) {
       this._applyDocPrefsDebouncer.flush();
     }
+
+    this._clearPendingQuickFilters();
 
     this.columns = [];
     this.view = null;
@@ -587,7 +635,7 @@ Polymer({
   fetch() {
     return new Promise((resolve, error) => {
       this._fetchDebouncer = Debouncer.debounce(this._fetchDebouncer, timeOut.after(100), () => {
-        if (this.view) {
+        if (this.view && typeof this.view.fetch === 'function') {
           this.view.fetch().then(resolve).catch(error);
         } else {
           resolve();
@@ -598,7 +646,10 @@ Polymer({
 
   reset() {
     if (this.view) {
-      this.view.reset();
+      // Guard: only call reset if view exists and method is available.
+      if (typeof this.view.reset === 'function') {
+        this.view.reset();
+      }
     }
   },
 
@@ -608,7 +659,7 @@ Polymer({
       this.unlisten(oldView, 'selected-items-changed', '_selectedItemsChanged');
       this.unlisten(oldView, 'settings-changed', '_saveViewSettings');
       this.unlisten(oldView, 'items-changed', '_itemsChanged');
-      this.unlisten(oldView, 'quick-filters-changed', '_quickFiltersChanged');
+      this.unlisten(oldView, 'quick-filters-changed', '_handleViewQuickFiltersSync');
       this.unlisten(oldView, 'select-all-active-changed', '_selectAllActiveChanged');
       this.unlisten(oldView, '_excluded-items-changed', '_excludedDocsChanged');
       // we need to clear the selected items and selection (removes selection synchronization)
@@ -638,12 +689,25 @@ Polymer({
       this.listen(view, 'selected-items-changed', '_selectedItemsChanged');
       this.listen(view, 'settings-changed', '_saveViewSettings');
       this.listen(view, 'items-changed', '_itemsChanged');
-      this.listen(view, 'quick-filters-changed', '_quickFiltersChanged');
+      this.listen(view, 'quick-filters-changed', '_handleViewQuickFiltersSync');
       this.listen(view, 'select-all-active-changed', '_selectAllActiveChanged');
       this.listen(view, '_excluded-items-changed', '_excludedDocsChanged');
       view.nxProvider = this.nxProvider;
-      // update view
+      // update view - now safe as reset/fetch have defensive checks
+      // reset first
       this.reset();
+
+      // restore quick filters after reset — single clone shared safely across provider and view
+      const restoredQuickFilters = this._cloneQuickFilters(this.quickFilters);
+      if (this.nxProvider) {
+        this.set('nxProvider.quickFilters', restoredQuickFilters);
+      }
+
+      if (view.quickFilters !== undefined) {
+        view.quickFilters = restoredQuickFilters.slice();
+      }
+
+      // fetch after state restore
       this.fetch();
       this.fire('search-results-view', { view, name: this.name });
     }
@@ -707,16 +771,38 @@ Polymer({
   },
 
   _updateActionContext() {
-    this.actionContext = {
-      baseUrl: this.$.nxcon.url,
-      displayMode: this.displayMode,
-      nxProvider: this.nxProvider,
-      selectedItems: this.selectedItems,
-      items: this.items,
-      columns: this.columns,
-      document: this.document,
-      selection: this.view && this.view.selectAllActive ? this.view : this.selectedItems,
-    };
+    /* Always publish the base action context so slots receive a model even during
+     * the timing window where items are not ready yet; only resolve items once
+     * one of the supported data paths is available to avoid flicker.
+     *
+     * Note: During view initialization, this.items may temporarily return [] even when
+     * hasList is true (iron-list not fully ready). This is acceptable because:
+     * 1. The observer watches view.* and will fire again when items become available
+     * 2. We listen to 'items-changed' event which fires when items are ready (line 581)
+     * 3. The temporary [] is quickly replaced, and actions/toolbar update naturally
+     */
+    try {
+      const hasItems = this.view && Array.isArray(this.view.items);
+      const hasList = this.view && this.view.$ && this.view.$.list;
+
+      const actionContext = {
+        baseUrl: this.$.nxcon.url,
+        displayMode: this.displayMode,
+        nxProvider: this.nxProvider,
+        selectedItems: this.selectedItems,
+        columns: this.columns,
+        document: this.document,
+        selection: this.view && this.view.selectAllActive ? this.view : this.selectedItems,
+      };
+
+      if (hasItems || hasList) {
+        actionContext.items = this.items;
+      }
+
+      this.actionContext = actionContext;
+    } catch (e) {
+      /* Observer must not throw or selection toolbar stops updating for the rest of the session */
+    }
   },
 
   _clearSelectedItems() {
@@ -782,13 +868,21 @@ Polymer({
   clearSelection() {
     this._excludedDocs = -1;
     this.selectAllActive = false;
-    this.view.clearSelection();
+    // Guard: only call view method if view is ready.
+    if (this.view && typeof this.view.clearSelection === 'function') {
+      this.view.clearSelection();
+    }
   },
 
   selectItems(items) {
     this.clearSelection();
-    this.view.selectItems(items);
-    this.view.notifyResize();
+    // Guard: only call view methods if view is ready.
+    if (this.view && typeof this.view.selectItems === 'function') {
+      this.view.selectItems(items);
+    }
+    if (this.view && typeof this.view.notifyResize === 'function') {
+      this.view.notifyResize();
+    }
   },
 
   refresh() {
@@ -885,9 +979,110 @@ Polymer({
     }
   },
 
-  _quickFiltersChanged(e) {
-    if (this.nxProvider && e.detail.value) {
-      this.quickFilters = this.nxProvider.quickFilters;
+  _handleViewQuickFiltersSync(e) {
+    let incomingFilters;
+    if (Array.isArray(e?.detail?.value)) {
+      incomingFilters = this._cloneQuickFilters(e.detail.value);
+    } else if (this.nxProvider && Array.isArray(this.nxProvider.quickFilters)) {
+      incomingFilters = this._cloneQuickFilters(this.nxProvider.quickFilters);
+    }
+
+    if (!incomingFilters) {
+      return;
+    }
+
+    if (
+      this._quickFiltersDirty &&
+      !this._quickFiltersEqual(incomingFilters, this._pendingQuickFilters || this.quickFilters)
+    ) {
+      const pendingFilters = this._cloneQuickFilters(this._pendingQuickFilters || this.quickFilters);
+      this.quickFilters = pendingFilters;
+      if (this.nxProvider) {
+        this.set('nxProvider.quickFilters', pendingFilters.slice());
+      }
+      if (this.view?.quickFilters !== undefined) {
+        this.view.quickFilters = pendingFilters.slice();
+      }
+      this._scheduleQuickFilterFetch(this._quickFiltersRequestId);
+      return;
+    }
+
+    this.quickFilters = incomingFilters;
+    if (this._quickFiltersDirty && this._quickFiltersEqual(incomingFilters, this._pendingQuickFilters)) {
+      this._clearPendingQuickFilters();
+    }
+  },
+
+  _nextQuickFiltersRequestId() {
+    this._quickFiltersRequestId = (this._quickFiltersRequestId || 0) + 1;
+    return this._quickFiltersRequestId;
+  },
+
+  _setPendingQuickFilters(filters) {
+    this.quickFilters = filters;
+    this._pendingQuickFilters = filters.slice();
+    this._quickFiltersDirty = true;
+  },
+
+  _clearPendingQuickFilters() {
+    this._quickFiltersDirty = false;
+    this._pendingQuickFilters = null;
+  },
+
+  _scheduleQuickFilterFetch(requestId) {
+    this._quickFilterDebouncer = Debouncer.debounce(this._quickFilterDebouncer, timeOut.after(50), () => {
+      this.fetch()
+        .then(() => this._finalizeQuickFilterSync(requestId))
+        .catch(() => this._finalizeQuickFilterSync(requestId));
+    });
+  },
+
+  _finalizeQuickFilterSync(requestId) {
+    if (!this._quickFiltersDirty || requestId !== this._quickFiltersRequestId) {
+      return;
+    }
+
+    if (this._quickFiltersEqual(this.quickFilters, this._pendingQuickFilters)) {
+      this._clearPendingQuickFilters();
+    }
+  },
+
+  _cloneQuickFilters(filters) {
+    if (!Array.isArray(filters)) {
+      return [];
+    }
+    return filters.slice();
+  },
+
+  _quickFiltersEqual(a, b) {
+    // Quick filters are always flat arrays of strings; JSON.stringify is safe here.
+    // If filter entries ever become objects, switch to a deep-equality comparison.
+    return JSON.stringify(Array.isArray(a) ? a : []) === JSON.stringify(Array.isArray(b) ? b : []);
+  },
+
+  _enforcePendingQuickFilters() {
+    // Re-entrancy guard: setting this.quickFilters below re-triggers this observer via Polymer
+    if (this._enforcingPending) return;
+    if (!this._quickFiltersDirty || !this._pendingQuickFilters) {
+      return;
+    }
+
+    if (this._quickFiltersEqual(this.quickFilters, this._pendingQuickFilters)) {
+      return;
+    }
+
+    this._enforcingPending = true;
+    try {
+      const pendingFilters = this._cloneQuickFilters(this._pendingQuickFilters);
+      this.quickFilters = pendingFilters;
+      if (this.nxProvider) {
+        this.set('nxProvider.quickFilters', pendingFilters.slice());
+      }
+      if (this.view?.quickFilters !== undefined) {
+        this.view.quickFilters = pendingFilters.slice();
+      }
+    } finally {
+      this._enforcingPending = false;
     }
   },
 
@@ -1171,7 +1366,7 @@ Polymer({
     }
 
     // Fallback chain: backend prefs → localStorage → table defaults
-    let settingsToApply = null;
+    let settingsToApply;
 
     // 1. Primary: backend prefs (from globalPrefs property)
     if (prefs && Object.keys(prefs).length > 0) {
@@ -1341,7 +1536,7 @@ Polymer({
     }
 
     // Fallback chain: backend prefs → localStorage → table defaults
-    let settingsToApply = null;
+    let settingsToApply;
 
     if (prefs && Object.keys(prefs).length > 0) {
       settingsToApply = prefs;

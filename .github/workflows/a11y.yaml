@@ -21,15 +21,14 @@ on:
       REPOSITORY_MANAGER_PASSWORD:
         required: true
 
-permissions:
-  contents: read
-
 env:
   NPM_REPOSITORY: https://packages.nuxeo.com/repository/npm-public/
 
 jobs:
   a11y:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Debug
@@ -56,7 +55,7 @@ jobs:
           scope: '@nuxeo'
 
       - name: Setup Maven build
-        uses: nuxeo/gh-build-tools/.github/actions/setup-maven-build@v0.10.0
+        uses: nuxeo/gh-build-tools/.github/actions/setup-maven-build@v0.10.4
         with:
           java-version: ${{ (github.base_ref || inputs.branch || github.ref_name) == 'lts-2025' && 21 || 17 }}
 
@@ -75,25 +74,31 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_PACKAGES_TOKEN }}
         run: |
-          npm install
+          npm ci --ignore-scripts
           pushd packages/nuxeo-web-ui-ftest
-          npm install
+          npm ci
           popd
           pushd packages/nuxeo-designer-catalog
-          npm install
+          npm ci
           popd
 
       - name: Ensure latest @nuxeo RC packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_PACKAGES_TOKEN }}
         run: |
-          ELEMENTS_VERSION=$(npm view @nuxeo/nuxeo-ui-elements versions --json \
-            | jq -r '.[]' \
-            | grep -E "2025\.[0-9]+\.[0-9]+-rc\.[0-9]+$" \
-            | sort -V | tail -n1)
+          ELEMENTS_VERSION=$(
+            for pkg in @nuxeo/nuxeo-elements @nuxeo/nuxeo-ui-elements @nuxeo/nuxeo-dataviz-elements @nuxeo/testing-helpers; do
+              npm view "$pkg" versions --json | jq -r '.[]'
+            done | grep -E "2025\.[0-9]+\.[0-9]+-rc\.[0-9]+$" \
+                 | sort | uniq -c | awk '$1 == 4 {print $2}' | sort -V | tail -n1
+          )
           echo "Resolved latest nuxeo-elements RC: $ELEMENTS_VERSION"
+          if [ -z "$ELEMENTS_VERSION" ]; then
+            echo "::error::Could not resolve a common RC version across all @nuxeo packages"
+            exit 1
+          fi
 
-          npm install \
+          npm install --no-package-lock \
             @nuxeo/nuxeo-elements@"$ELEMENTS_VERSION" \
             @nuxeo/nuxeo-ui-elements@"$ELEMENTS_VERSION" \
             @nuxeo/nuxeo-dataviz-elements@"$ELEMENTS_VERSION" \
@@ -101,12 +106,14 @@ jobs:
 
       - name: Web UI build
         env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PACKAGES_TOKEN }}
           MVN_REPO_USERNAME: ${{ secrets.REPOSITORY_MANAGER_USERNAME }}
           MVN_REPO_PASSWORD: ${{ secrets.REPOSITORY_MANAGER_PASSWORD }}
         run: mvn -B -ntp install
 
       - name: A11y checks
         env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PACKAGES_TOKEN }}
           MVN_REPO_USERNAME: ${{ secrets.REPOSITORY_MANAGER_USERNAME }}
           MVN_REPO_PASSWORD: ${{ secrets.REPOSITORY_MANAGER_PASSWORD }}
         run: mvn -B -ntp -f plugin/a11y install
