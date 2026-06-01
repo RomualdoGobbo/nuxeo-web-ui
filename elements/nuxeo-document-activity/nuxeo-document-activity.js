@@ -34,10 +34,20 @@ Polymer({
     <style>
       .row {
         @apply --layout-horizontal;
+        align-items: center;
+      }
+
+      nuxeo-user-tag {
+        flex-shrink: 1;
+        min-width: 0;
+        max-width: 40%;
+        overflow: hidden;
       }
 
       .value {
         margin: 0 4px 7px;
+        flex: 1;
+        min-width: 0;
       }
 
       .datetime {
