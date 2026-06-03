@@ -61,9 +61,19 @@ Polymer({
   _template: html`
     <style include="nuxeo-styles">
       :host {
-        @apply --layout-horizontal;
-        @apply --layout-flex;
-        @apply --layout-center;
+        position: absolute;
+        width: 0;
+        height: 0;
+        overflow: visible;
+        pointer-events: none;
+      }
+
+      #searchButton {
+        pointer-events: auto;
+      }
+
+      #suggester {
+        pointer-events: auto;
       }
 
       paper-input {
