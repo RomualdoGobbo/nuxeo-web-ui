@@ -144,6 +144,15 @@ Polymer({
         display: flex;
         flex-direction: column;
         overflow: auto;
+        position: relative;
+      }
+
+      nuxeo-suggester {
+        position: absolute;
+        width: 0;
+        height: 0;
+        overflow: visible;
+        pointer-events: none;
       }
 
       /* logo */
