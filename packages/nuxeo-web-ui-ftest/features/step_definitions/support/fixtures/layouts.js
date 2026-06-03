@@ -367,6 +367,7 @@ global.fieldRegistry.register(
       }
       await dialog.waitForVisible('paper-button[id="save"]');
       await dialog.$('paper-button[id="save"]').click();
+      await dialog.waitForDisplayed({ reverse: true });
     }
   },
 );
